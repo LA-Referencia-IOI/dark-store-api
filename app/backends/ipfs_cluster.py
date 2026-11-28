@@ -29,6 +29,7 @@ class _EndpointPool:
     def __init__(self, urls: list[str], cooldown_seconds: float = 30.0):
         self.urls = tuple(urls)
         self.cooldown_seconds = max(float(cooldown_seconds), 0.0)
+        self.last_healthy: str | None = None
         self._next_index = 0
         self._cooldown_until: dict[str, float] = {}
         self._lock = asyncio.Lock()
@@ -427,55 +428,66 @@ class IPFSClusterBackend(StorageBackend):
                     peers.append(value)
             return peers
 
-    async def _probe_any(self, method: str, pool: _EndpointPool, path: str) -> bool:
-        """Probe a pool within a bounded total health-check budget."""
+    async def _probe(
+        self, method: str, pool: _EndpointPool, path: str, *, peers: bool = False
+    ) -> bool | list[dict[str, Any]]:
+        """Try the last healthy route first. Data-plane cooldowns are only hints."""
         client = await self._http()
-        deadline = monotonic() + min(4.0, self.timeout)
-        for base_url in await pool.ordered():
-            remaining = deadline - monotonic()
-            if remaining <= 0:
+        urls = list(pool.urls)
+        if pool.last_healthy in urls:
+            urls.remove(pool.last_healthy)
+            urls.insert(0, pool.last_healthy)
+        deadline = monotonic() + min(3.0 if peers else 4.0, self.timeout)
+        for index, url in enumerate(urls):
+            # Reserve time for fallback even if DNS or a streaming response stalls.
+            budget = min(2.0, (deadline - monotonic()) / (len(urls) - index))
+            if budget <= 0:
                 break
             try:
-                response = await getattr(client, method)(
-                    f"{base_url}{path}", timeout=min(2.0, remaining)
-                )
-                if response.status_code == 200:
-                    await pool.succeeded(base_url)
-                    return True
-                if self._retryable_status(response.status_code):
-                    await pool.failed(base_url)
-            except httpx.RequestError:
-                await pool.failed(base_url)
+                async with asyncio.timeout(budget):
+                    response = await getattr(client, method)(f"{url}{path}", timeout=budget)
+                    if response.status_code == 200:
+                        result = self._extract_peers(response) if peers else True
+                        if not peers or any(
+                            (peer.get("id") or peer.get("peername")) and not peer.get("error")
+                            for peer in result
+                        ):
+                            pool.last_healthy = url
+                            await pool.succeeded(url)
+                            return result
+            except (TimeoutError, httpx.RequestError, ValueError):
+                pass
+            await pool.failed(url)
+        if peers:
+            # /peers can stream a healthy local record and then stall while
+            # gathering a departed member. Check each configured peer directly.
+            async def local_identity(url: str) -> dict[str, Any] | None:
+                budget = min(1.0, self.timeout)
+                try:
+                    async with asyncio.timeout(budget):
+                        response = await client.get(f"{url}/id", timeout=budget)
+                        if response.status_code == 200:
+                            identity = response.json()
+                            if (
+                                isinstance(identity, dict)
+                                and identity.get("id")
+                                and not identity.get("error")
+                                and isinstance(identity.get("ipfs"), dict)
+                                and identity["ipfs"].get("id")
+                                and not identity["ipfs"].get("error")
+                            ):
+                                await pool.succeeded(url)
+                                return identity
+                except (TimeoutError, httpx.RequestError, ValueError):
+                    pass
+                return None
+
+            identities = await asyncio.gather(*(local_identity(url) for url in urls))
+            return [identity for identity in identities if identity is not None]
         return False
 
-    async def _probe_cluster_peers(self) -> list[dict[str, Any]]:
-        """Return peers from the first healthy local Cluster endpoint.
-
-        A slow endpoint must not consume the minter's full Store API timeout;
-        each attempt is short and the entire probe has one bounded deadline.
-        """
-        client = await self._http()
-        deadline = monotonic() + min(4.0, self.timeout)
-        for base_url in await self._cluster_pool.ordered():
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                break
-            try:
-                response = await client.get(
-                    f"{base_url}/peers", timeout=min(2.0, remaining)
-                )
-                if response.status_code == 200:
-                    peers = self._extract_peers(response)
-                    await self._cluster_pool.succeeded(base_url)
-                    return peers
-                if self._retryable_status(response.status_code):
-                    await self._cluster_pool.failed(base_url)
-            except httpx.RequestError:
-                await self._cluster_pool.failed(base_url)
-        return []
-
     async def read_health_check(self) -> bool:
-        healthy = await self._probe_any("post", self._ipfs_pool, "/api/v0/id")
+        healthy = await self._probe("post", self._ipfs_pool, "/api/v0/id")
         self.last_health = {
             "dimension": "read",
             "error": None if healthy else "no local Kubo endpoint is healthy",
@@ -501,8 +513,8 @@ class IPFSClusterBackend(StorageBackend):
                 pass
 
         kubo_ok, peers = await asyncio.gather(
-            self._probe_any("post", self._ipfs_pool, "/api/v0/id"),
-            self._probe_cluster_peers(),
+            self._probe("post", self._ipfs_pool, "/api/v0/id"),
+            self._probe("get", self._cluster_pool, "/peers", peers=True),
         )
 
         available_names = {

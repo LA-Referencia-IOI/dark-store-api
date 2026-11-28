@@ -73,6 +73,9 @@ def run():
         "app.main:app",
         host=settings.api_host,
         port=settings.api_port,
+        # Keep slow DNS lookups for an offline site from occupying libuv's
+        # shared resolver workers and starving lookups for reachable sites.
+        loop="asyncio",
         reload=False,
         log_level=settings.log_level.lower(),
     )

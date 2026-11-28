@@ -68,6 +68,15 @@ normal asynchronous progress, while `error` is a real Cluster error.
 failed when multiple visible Cluster peers advertise the same Kubo peer
 identity, because that would make HA replica counts misleading.
 
+Readiness probes prefer the last endpoint that answered and reserve time for
+fallback. During a peer outage, Cluster can send HTTP 200 for `/peers` while
+the membership response is still incomplete. If membership cannot be read,
+Store queries `/id` on the configured Cluster endpoints concurrently. In this
+case the peer count describes responding endpoints with a Kubo identity.
+Duplicate Kubo identities still fail write readiness. The service entry point
+uses asyncio so a slow Docker DNS lookup for an offline site can coexist with
+lookups for healthy sites. Readiness never writes pins.
+
 ## Read-only Store API
 
 Set `STORE_API_MODE=read_only` for a Store API placed next to a Resolver. It

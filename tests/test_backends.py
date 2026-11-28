@@ -371,3 +371,65 @@ class TestIPFSClusterBackend:
         info = await backend().store(b"content")
         assert info.cid == "bafy-cluster-cid"
         assert info.size == 7
+
+
+@pytest.mark.asyncio
+async def test_health_keeps_time_for_another_route_and_reuses_the_healthy_one():
+    import asyncio
+
+    calls = []
+
+    async def transport(request):
+        calls.append(request.url.host)
+        if request.url.host.endswith("-a"):
+            # Simulate DNS or a response that outlasts the HTTP phase timeout.
+            await asyncio.sleep(5)
+        payload = [{"id": "peer-b"}] if request.url.path == "/peers" else {"ID": "kubo-b"}
+        return httpx.Response(200, json=payload)
+
+    instance = backend(timeout=.4)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        instance._client = client
+        await instance._cluster_pool.failed("http://cluster-b")
+        assert await asyncio.wait_for(instance.write_health_check(), 1)
+        assert set(calls) == {"cluster-a", "cluster-b", "ipfs-a", "ipfs-b"}
+        calls.clear()
+        assert await instance.write_health_check(refresh=True)
+        assert sorted(calls) == ["cluster-b", "ipfs-b"]
+
+
+@pytest.mark.asyncio
+async def test_health_does_not_reuse_old_success_when_all_endpoints_fail():
+    online = True
+
+    def transport(request):
+        return httpx.Response(200, json=[{"id": "peer"}]) if online else httpx.Response(503)
+
+    instance = backend()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        instance._client = client
+        assert await instance.write_health_check()
+        online = False
+        assert not await instance.write_health_check(refresh=True)
+        assert instance.last_health["available_cluster_peers"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_stalled_membership_uses_live_peer_identities(duplicate):
+    import asyncio
+
+    async def transport(request):
+        if request.url.path == "/peers":
+            await asyncio.sleep(5)
+        if request.url.path == "/api/v0/id":
+            return httpx.Response(200, json={"ID": "local-kubo"})
+        if request.url.host == "cluster-b" and not duplicate:
+            raise httpx.ConnectError("peer down", request=request)
+        return httpx.Response(200, json={"id": request.url.host, "ipfs": {"id": "local-kubo"}})
+
+    instance = backend(timeout=.2)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        instance._client = client
+        assert await instance.write_health_check() is (not duplicate)
+        assert bool(instance.last_health["duplicate_ipfs_peer_ids"]) is duplicate
