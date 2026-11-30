@@ -33,8 +33,9 @@ observed yet:
 }
 ```
 
-Store API returns the CID when Cluster accepts the local `add`; it does not
-wait for the first observed pin. The replication worker later observes and
+Store returns the CID after Cluster accepts the write. With pin-everywhere
+enabled this includes finding the existing allocation or obtaining acceptance
+of the pin request. Confirming a local copy happens asynchronously. The replication worker later observes and
 repairs replicas, and Store API never unpins automatically.
 
 ## Configuration

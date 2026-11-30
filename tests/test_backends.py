@@ -6,7 +6,7 @@ import tempfile
 import httpx
 import pytest
 
-from app.backends.base import ContentNotFoundError, ReplicationQuorumError
+from app.backends.base import ContentNotFoundError, ReplicationQuorumError, StorageError
 from app.backends.filesystem import FileSystemBackend
 from app.backends.ipfs_cluster import IPFSClusterBackend
 
@@ -102,6 +102,43 @@ def backend(**overrides):
     return IPFSClusterBackend(**values)
 
 
+@pytest.mark.asyncio
+async def test_global_store_preserves_pin_metadata_on_retry_after_lost_response():
+    catalog = {}
+    calls = []
+
+    def cluster(request):
+        route = (request.method, request.url.path)
+        calls.append(route)
+        if route == ("POST", "/add"):
+            assert request.url.params["no-pin"] == "true"
+            return httpx.Response(200, json={"Hash": "bafy"})
+        if route == ("GET", "/allocations/bafy"):
+            if "bafy" in catalog:
+                return httpx.Response(200, json=catalog["bafy"])
+            return httpx.Response(404)
+        assert route == ("POST", "/pins/bafy")
+        assert dict(request.url.params) == {"replication-min": "-1", "replication-max": "-1"}
+        catalog["bafy"] = {"cid": "bafy", "metadata": {}}
+        raise httpx.ReadTimeout("response lost after Cluster recorded the pin", request=request)
+
+    store = backend(pin_everywhere=True, cluster_api_urls=["http://cluster-a"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cluster)) as client:
+        store._client = client
+        with pytest.raises(StorageError):
+            await store.store(b"data")
+
+        # A catalog writer can attach metadata before the caller retries.
+        catalog["bafy"]["metadata"]["collection"] = "archive"
+        assert (await store.store(b"data")).cid == "bafy"
+
+    assert catalog["bafy"]["metadata"] == {"collection": "archive"}
+    assert calls == [
+        ("POST", "/add"), ("GET", "/allocations/bafy"), ("POST", "/pins/bafy"),
+        ("POST", "/add"), ("GET", "/allocations/bafy"),
+    ]
+
+
 class TestIPFSClusterBackend:
     @pytest.fixture(autouse=True)
     def fake_http(self, monkeypatch):
@@ -163,6 +200,26 @@ class TestIPFSClusterBackend:
             assert writes[0][2]["params"] == {"replication-min": -1, "replication-max": -1}
         else:
             assert writes == []
+
+    @pytest.mark.asyncio
+    async def test_global_store_retries_after_add_without_confirmed_allocation(self):
+        add = ("POST", "http://cluster-a/add")
+        lookup = ("GET", "http://cluster-a/allocations/bafy")
+        pin = ("POST", "http://cluster-a/pins/bafy")
+        fallback_add = ("POST", "http://cluster-b/add")
+        _FakeAsyncClient.routes = {
+            add: _FakeResponse(200, {"Hash": "bafy"}),
+            lookup: [httpx.ConnectError("disconnected after add"), _FakeResponse(404)],
+            pin: _FakeResponse(200),
+            fallback_add: _FakeResponse(503),
+        }
+        store = backend(pin_everywhere=True)
+        with pytest.raises(StorageError):
+            await store.store(b"data")
+        assert [call[:2] for call in _FakeAsyncClient.calls] == [add, lookup, fallback_add]
+
+        assert (await store.store(b"data")).cid == "bafy"
+        assert [call[:2] for call in _FakeAsyncClient.calls[3:]] == [fallback_add, add, lookup, pin]
 
     @pytest.mark.asyncio
     async def test_ensure_replication_promotes_without_uploading(self):

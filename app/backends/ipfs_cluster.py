@@ -139,7 +139,6 @@ class IPFSClusterBackend(StorageBackend):
 
     async def _store_with_slot(self, content: bytes) -> ContentInfo:
         failures: list[str] = []
-        info: ContentInfo | None = None
         client = await self._http()
         for base_url in await self._cluster_pool.ordered():
             try:
@@ -174,7 +173,8 @@ class IPFSClusterBackend(StorageBackend):
                     else:
                         allocation.raise_for_status()
                 await self._cluster_pool.succeeded(base_url)
-                break
+                logger.info("Accepted CID=%s for asynchronous Cluster pinning", info.cid)
+                return info
             except httpx.RequestError as exc:
                 await self._cluster_pool.failed(base_url)
                 failures.append(f"{base_url}: {exc}")
@@ -183,13 +183,9 @@ class IPFSClusterBackend(StorageBackend):
                     f"Cluster REST add failed at {base_url}: {exc}"
                 ) from exc
 
-        if info is None:
-            raise StorageError(
-                "all local Cluster REST endpoints failed: " + "; ".join(failures)
-            )
-
-        logger.info("Accepted CID=%s for asynchronous Cluster pinning", info.cid)
-        return info
+        raise StorageError(
+            "all local Cluster REST endpoints failed: " + "; ".join(failures)
+        )
 
     async def ensure_replication(self, cids: list[str], target_replicas: int) -> dict[str, str]:
         """Increase existing pin allocations without re-uploading payloads."""

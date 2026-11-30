@@ -58,13 +58,13 @@ stripped of trailing slashes and split into an `ipfs` pool and a `cluster` pool.
 
 ## Write path
 
-1. `POST /v1/store` (raw bytes, any content type) → the backend posts the payload to
-   a Cluster REST peer: `POST {cluster}/add?cid-version=1&pin=true&local=true&replication-min=1&replication-max=1&stream-channels=false`.
-2. The first endpoint that accepts the add wins; the CID and size are returned
-   **immediately**. `replication` in the response is `null`: acceptance is not
-   availability.
-3. Pin propagation is asynchronous. The Minter's replication worker observes it
-   through `status` calls.
+1. Store uploads the bytes to a Cluster REST endpoint with CIDv1 and
+   `local=true`. Finite replication requests one initial allocation.
+2. With `pin_everywhere`, Store uses `no-pin=true`, looks up the CID's current
+   allocation and requests a `-1/-1` pin only when the lookup returns 404.
+   A retry can therefore reuse an existing pin and its metadata.
+3. After acceptance Store returns the CID and size. The replication worker
+   observes confirmed copies separately through the status API.
 
 CIDv1 is always used. Failures: a timeout, refused connection, `429` or `5xx`
 (`_retryable_status`) puts the endpoint in a 30-second cooldown and tries the next
