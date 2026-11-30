@@ -433,3 +433,68 @@ async def test_stalled_membership_uses_live_peer_identities(duplicate):
         instance._client = client
         assert await instance.write_health_check() is (not duplicate)
         assert bool(instance.last_health["duplicate_ipfs_peer_ids"]) is duplicate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_failure", ["write", "probe"])
+async def test_probes_and_round_robin_writes_share_a_cooldown(monkeypatch, first_failure):
+    import asyncio
+
+    now = [0.0]
+    monkeypatch.setattr("app.backends.ipfs_cluster.monotonic", lambda: now[0])
+    calls = []
+
+    async def transport(request):
+        host, path = request.url.host, request.url.path
+        calls.append((host, path))
+        await asyncio.sleep(0)
+        if host == "cluster-a" and now[0] < 30:
+            raise httpx.ConnectError("offline", request=request)
+        if path == "/peers":
+            # The healthy peer is reachable even if global membership stalls.
+            raise httpx.ReadTimeout("membership incomplete", request=request)
+        if path == "/id":
+            return httpx.Response(200, json={"id": host, "ipfs": {"id": host + "-kubo"}})
+        return httpx.Response(200, json={"Hash": "bafy"})
+
+    store = backend()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        store._client = client
+        if first_failure == "write":
+            assert (await store.store(b"first")).cid == "bafy"
+        else:
+            assert await store.write_health_check(refresh=True)
+        calls.clear()
+        # Concurrent monitoring shares a live check even when bypassing the TTL.
+        assert all(await asyncio.gather(*(store.write_health_check(refresh=True) for _ in range(4))))
+        assert calls.count(("cluster-b", "/peers")) == 1
+        assert calls.count(("cluster-b", "/id")) == 1
+        for _ in range(3):
+            await store.store(b"data")
+        assert ("cluster-a", "/add") not in calls
+        assert all(host != "cluster-a" for host, _ in calls)
+        now[0] += 31
+        calls.clear()
+        for _ in range(2):
+            await store.store(b"data")
+        assert sorted(calls) == [("cluster-a", "/add"), ("cluster-b", "/add")]
+
+
+@pytest.mark.asyncio
+async def test_stalled_membership_then_healthy_alternative_informs_write():
+    attempts = []
+    def transport(request):
+        if request.url.host == "cluster-a" and request.url.path == "/peers":
+            raise httpx.ReadTimeout("membership unavailable", request=request)
+        if request.url.path == "/add":
+            attempts.append(request.url.host)
+            return httpx.Response(200, json={"Hash": "bafy"})
+        payload = [{"id": "peer-b"}] if request.url.path == "/peers" else {"ID": "kubo"}
+        return httpx.Response(200, json=payload)
+
+    store = backend()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        store._client = client
+        assert await store.write_health_check(refresh=True)
+        await store.store(b"data")
+        assert attempts == ["cluster-b"]

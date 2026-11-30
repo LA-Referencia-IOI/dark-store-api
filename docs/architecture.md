@@ -71,6 +71,12 @@ CIDv1 is always used. Failures: a timeout, refused connection, `429` or `5xx`
 one; a non-retryable HTTP error aborts as `StorageError`; if all endpoints fail,
 `500`.
 
+The Cluster pool shares failures between writes and readiness checks. Probes
+leave the round-robin cursor alone and check available endpoints before
+cooling ones. If global membership stalls, a live local Cluster and Kubo
+identity on an available endpoint can establish readiness. Concurrent refreshes
+share the in-flight check. Kubo keeps a separate availability history.
+
 ## Status model
 
 `GET {cluster}/pins/{cid}` gives per-peer assignments. Store API reports:

@@ -30,6 +30,7 @@ class _EndpointPool:
         self.urls = tuple(urls)
         self.cooldown_seconds = max(float(cooldown_seconds), 0.0)
         self.last_healthy: str | None = None
+        self.probe_task: asyncio.Task | None = None
         self._next_index = 0
         self._cooldown_until: dict[str, float] = {}
         self._lock = asyncio.Lock()
@@ -39,11 +40,16 @@ class _EndpointPool:
             start = self._next_index
             self._next_index = (self._next_index + 1) % len(self.urls)
             rotated = list(self.urls[start:]) + list(self.urls[:start])
-            now = monotonic()
-            available = [
-                url for url in rotated if self._cooldown_until.get(url, 0.0) <= now
-            ]
-            return available or rotated
+            available, cooling = self.partition(rotated)
+            return available or cooling
+
+    def partition(self, urls: list[str]) -> tuple[list[str], list[str]]:
+        now = monotonic()
+        available, cooling = [], []
+        for url in urls:
+            group = cooling if self._cooldown_until.get(url, 0.0) > now else available
+            group.append(url)
+        return available, cooling
 
     async def failed(self, url: str) -> None:
         async with self._lock:
@@ -107,6 +113,12 @@ class IPFSClusterBackend(StorageBackend):
             )
 
     async def close(self) -> None:
+        # A caller may have cancelled its wait for a shared health check.
+        pending = [p.probe_task for p in (self._ipfs_pool, self._cluster_pool)
+                   if p.probe_task is not None and not p.probe_task.done()]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -431,60 +443,89 @@ class IPFSClusterBackend(StorageBackend):
     async def _probe(
         self, method: str, pool: _EndpointPool, path: str, *, peers: bool = False
     ) -> bool | list[dict[str, Any]]:
-        """Try the last healthy route first. Data-plane cooldowns are only hints."""
+        # Each pool has one health check. Concurrent callers can share its
+        # live observation without queuing more DNS lookups for an offline peer.
+        if pool.probe_task is None or pool.probe_task.done():
+            pool.probe_task = asyncio.create_task(self._probe_pool(method, pool, path, peers))
+        return await asyncio.shield(pool.probe_task)
+
+    async def _probe_pool(self, method, pool, path, peers):
         client = await self._http()
         urls = list(pool.urls)
         if pool.last_healthy in urls:
             urls.remove(pool.last_healthy)
             urls.insert(0, pool.last_healthy)
-        deadline = monotonic() + min(3.0 if peers else 4.0, self.timeout)
-        for index, url in enumerate(urls):
-            # Reserve time for fallback even if DNS or a streaming response stalls.
-            budget = min(2.0, (deadline - monotonic()) / (len(urls) - index))
-            if budget <= 0:
-                break
-            try:
-                async with asyncio.timeout(budget):
-                    response = await getattr(client, method)(f"{url}{path}", timeout=budget)
-                    if response.status_code == 200:
-                        result = self._extract_peers(response) if peers else True
-                        if not peers or any(
-                            (peer.get("id") or peer.get("peername")) and not peer.get("error")
-                            for peer in result
-                        ):
-                            pool.last_healthy = url
-                            await pool.succeeded(url)
-                            return result
-            except (TimeoutError, httpx.RequestError, ValueError):
-                pass
-            await pool.failed(url)
-        if peers:
-            # /peers can stream a healthy local record and then stall while
-            # gathering a departed member. Check each configured peer directly.
-            async def local_identity(url: str) -> dict[str, Any] | None:
-                budget = min(1.0, self.timeout)
+        available, cooling = pool.partition(urls)
+        for group in (available, cooling):
+            if not group:
+                continue
+            share = len(group) / len(urls)
+            deadline = monotonic() + min(3.0 if peers else 4.0, self.timeout) * share
+            # Try a cooling endpoint early only after all alternatives fail.
+            # A partial membership response can still come from a healthy
+            # endpoint. Verify its local identity before crossing that boundary.
+            identity_candidates = []
+            for index, url in enumerate(group):
+                budget = min(2.0, (deadline - monotonic()) / (len(group) - index))
+                if budget <= 0:
+                    if peers:
+                        identity_candidates.append(url)
+                    continue
                 try:
                     async with asyncio.timeout(budget):
-                        response = await client.get(f"{url}/id", timeout=budget)
+                        response = await getattr(client, method)(f"{url}{path}", timeout=budget)
                         if response.status_code == 200:
-                            identity = response.json()
-                            if (
-                                isinstance(identity, dict)
-                                and identity.get("id")
-                                and not identity.get("error")
-                                and isinstance(identity.get("ipfs"), dict)
-                                and identity["ipfs"].get("id")
-                                and not identity["ipfs"].get("error")
+                            result = self._extract_peers(response) if peers else True
+                            if not peers or any(
+                                (peer.get("id") or peer.get("peername")) and not peer.get("error")
+                                for peer in result
                             ):
+                                # An alternate route answered. Remember the failed
+                                # membership attempts even without an identity retry.
+                                for unavailable in identity_candidates:
+                                    await pool.failed(unavailable)
+                                pool.last_healthy = url
                                 await pool.succeeded(url)
-                                return identity
+                                return result
+                except (httpx.ConnectTimeout, httpx.ConnectError):
+                    await pool.failed(url)
+                    continue
                 except (TimeoutError, httpx.RequestError, ValueError):
                     pass
-                return None
+                if peers:
+                    identity_candidates.append(url)
+                else:
+                    await pool.failed(url)
 
-            identities = await asyncio.gather(*(local_identity(url) for url in urls))
-            return [identity for identity in identities if identity is not None]
-        return False
+            if identity_candidates:
+                identities = await asyncio.gather(*(
+                    self._local_cluster_identity(client, pool, url, min(1.0, self.timeout) * share)
+                    for url in identity_candidates
+                ))
+                if any(identities):
+                    return [identity for identity in identities if identity]
+        return [] if peers else False
+
+    async def _local_cluster_identity(self, client, pool, url, budget):
+        try:
+            async with asyncio.timeout(budget):
+                response = await client.get(f"{url}/id", timeout=budget)
+                if response.status_code == 200:
+                    identity = response.json()
+                    if (
+                        isinstance(identity, dict)
+                        and identity.get("id")
+                        and not identity.get("error")
+                        and isinstance(identity.get("ipfs"), dict)
+                        and identity["ipfs"].get("id")
+                        and not identity["ipfs"].get("error")
+                    ):
+                        await pool.succeeded(url)
+                        return identity
+        except (TimeoutError, httpx.RequestError, ValueError):
+            pass
+        await pool.failed(url)
+        return None
 
     async def read_health_check(self) -> bool:
         healthy = await self._probe("post", self._ipfs_pool, "/api/v0/id")

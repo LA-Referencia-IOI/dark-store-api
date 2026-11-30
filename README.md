@@ -68,8 +68,11 @@ normal asynchronous progress, while `error` is a real Cluster error.
 failed when multiple visible Cluster peers advertise the same Kubo peer
 identity, because that would make HA replica counts misleading.
 
-Readiness probes prefer the last endpoint that answered and reserve time for
-fallback. During a peer outage, Cluster can send HTTP 200 for `/peers` while
+Writes rotate among available Cluster endpoints. Writes and health checks use
+the same 30-second cooldown within each Store process. Probes try the last
+healthy endpoint among available routes first. If all available routes fail,
+a live probe can try the cooling routes early. Concurrent probes of the same
+API share that check. Kubo and Cluster track their own endpoints. During a peer outage, Cluster can send HTTP 200 for `/peers` while
 the membership response is still incomplete. If membership cannot be read,
 Store queries `/id` on the configured Cluster endpoints concurrently. In this
 case the peer count describes responding endpoints with a Kubo identity.
