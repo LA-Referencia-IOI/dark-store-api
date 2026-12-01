@@ -607,3 +607,42 @@ async def test_lost_pin_response_reconciles_on_ordered_writer():
     assert record["metadata"] == {"collection": "archive"}
     assert calls == [("cluster-b", path) for path in
                      ["/add", "/allocations/bafy", "/pins/bafy", "/allocations/bafy"]]
+
+
+@pytest.mark.asyncio
+async def test_first_copy_fallback_does_not_change_global_durability():
+    urls = ["http://a", "http://b"]
+    calls = []
+    def cluster(request):
+        local = request.url.params.get("local") == "true"
+        host = request.url.host
+        calls.append((host, local))
+        if local and host == "a":
+            raise httpx.ConnectError("offline", request=request)
+        peers = {"b": {"status": "pinned"}}
+        if not local:
+            peers["a"] = {"status": "pinning"}
+        return httpx.Response(200, json={"cid": "cid", "peer_map": peers})
+    backend = IPFSClusterBackend(ipfs_api_urls=urls, cluster_api_urls=urls, add_order=urls)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cluster)) as client:
+        backend._client = client
+        assert (await backend.first_copy_status("cid")).replication.total_replicas == 1
+        assert calls == [("a", True), ("b", True)]
+        result = await backend.status("cid")
+        assert result.replication.total_replicas == 1
+        assert result.replication.pinning_replicas == 1
+        assert calls[-1] == ("b", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [{"cid": "other", "peer_map": {"a": {"status": "pinned"}}},
+                                  {"cid": "cid", "peer_map": {"a": {"status": "queued"}}}])
+async def test_first_copy_requires_positive_evidence_for_requested_cid(bad):
+    url = "http://a"
+    def cluster(request):
+        result = bad if request.url.params else {"cid": "cid", "peer_map": {"a": {"status":"pinning"}}}
+        return httpx.Response(200, json=result)
+    backend = IPFSClusterBackend(ipfs_api_urls=[url], cluster_api_urls=[url], add_order=[url])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cluster)) as client:
+        backend._client = client
+        assert (await backend.first_copy_status("cid")).replication.total_replicas == 0

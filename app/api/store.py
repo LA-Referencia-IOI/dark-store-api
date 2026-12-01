@@ -204,10 +204,14 @@ async def get_status_batch(
 
     semaphore = asyncio.Semaphore(get_settings().store_status_concurrency)
 
+    first_copy = set(payload.first_copy_cids)
+    if not first_copy.issubset(payload.cids):
+        raise HTTPException(status_code=422, detail="first_copy_cids must belong to cids")
+
     async def observe(cid: str) -> StatusResponse:
         try:
             async with semaphore:
-                status = await backend.status(cid)
+                status = await backend.first_copy_status(cid) if cid in first_copy else await backend.status(cid)
             return StatusResponse(
                 cid=status.cid,
                 status=status.status,

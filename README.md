@@ -22,6 +22,9 @@ another.
 | `GET` | `/health/write` | At least one local write path and one known Cluster peer are usable |
 | `GET` | `/health` | Write readiness normally; read readiness in `read_only` mode |
 
+A batch may include `first_copy_cids`, a subset of its requested CIDs. For those CIDs a Store with a configured add order checks peer-local pin status in that order. One matching local pinned report establishes a lower bound of one. If the peers cannot confirm a copy, Store consults global status. Omit the field for full replica counts, including checks before releasing retained data.
+
+
 A successful write returns the accepted CID; it does not imply a pin has been
 observed yet:
 

@@ -419,6 +419,37 @@ class IPFSClusterBackend(StorageBackend):
             raise ContentNotFoundError(f"content not found for CID: {cid}")
         raise StorageError("all local IPFS APIs failed: " + "; ".join(failures))
 
+    async def first_copy_status(self, cid: str) -> PinStatus:
+        # A local pinned report proves a lower bound of one. A negative or
+        # incomplete observation is never proof of absence across the cluster.
+        if self._add_order:
+            client = await self._http()
+            async with self._status_slots:
+                for url in await self._cluster_pool.ordered(self._add_order):
+                    try:
+                        response = await client.get(f"{url}/pins/{cid}", params={"local": "true"})
+                        if self._retryable_status(response.status_code):
+                            await self._cluster_pool.failed(url)
+                        if response.status_code != 200:
+                            continue
+                        report = response.json()
+                        if not isinstance(report, dict) or report.get("cid") != cid:
+                            continue
+                        peers = report.get("peer_map")
+                        if not isinstance(peers, dict) or len(peers) != 1:
+                            continue
+                        peer = next(iter(peers.values()))
+                        if isinstance(peer, dict) and peer.get("status") in {"pinned", "pin_pinned"}:
+                            await self._cluster_pool.succeeded(url)
+                            return PinStatus(cid, "pinned", ReplicationInfo(
+                                total_replicas=1, assigned_replicas=1, checked_at=datetime.now(timezone.utc)
+                            ))
+                    except httpx.RequestError:
+                        await self._cluster_pool.failed(url)
+                    except ValueError:
+                        continue
+        return await self.status(cid)
+
     async def status(self, cid: str) -> PinStatus:
         replication, statuses = await self._replication_snapshot(cid)
         if replication.total_replicas:

@@ -96,6 +96,10 @@ class StorageBackend(ABC):
         """
         pass
 
+    async def first_copy_status(self, cid: str) -> PinStatus:
+        """Observe enough evidence for one copy, falling back to the full status."""
+        return await self.status(cid)
+
     @abstractmethod
     async def ensure_replication(self, cids: list[str], target_replicas: int) -> dict[str, str]:
         """Raise the allocation target for already stored CIDs.

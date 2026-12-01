@@ -42,6 +42,7 @@ class BatchStatusRequest(BaseModel):
     """Bounded CID list for a single replication observation round."""
 
     cids: list[str] = Field(..., min_length=1, max_length=200)
+    first_copy_cids: list[str] = Field(default_factory=list, max_length=200)
 
 
 class BatchStatusResponse(BaseModel):
