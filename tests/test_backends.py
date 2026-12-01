@@ -555,3 +555,55 @@ async def test_stalled_membership_then_healthy_alternative_informs_write():
         assert await store.write_health_check(refresh=True)
         await store.store(b"data")
         assert attempts == ["cluster-b"]
+
+@pytest.mark.asyncio
+async def test_ordered_uploads_share_cooldown_and_restore_priority(monkeypatch):
+    from app.backends import ipfs_cluster
+    t = 10.0
+    monkeypatch.setattr(ipfs_cluster, "monotonic", lambda: t)
+    order = ["http://c3", "http://c1", "http://c2"]
+    store = backend(cluster_api_urls=sorted(order), add_order=order)
+    down = set()
+    calls = []
+
+    def upload(req):
+        calls.append(req.url.host)
+        if req.url.host in down:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"Hash": "bafy"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upload)) as store._client:
+        for failed, expected in [(set(), ["c3"]), ({"c3"}, ["c3", "c1"]),
+                                 ({"c1"}, ["c1", "c2"]), (set(), ["c2"])]:
+            down.update(failed)
+            calls.clear()
+            await store.store(b"example")
+            assert calls == expected
+        down.clear()
+        t += 31
+        calls.clear()
+        await store.store(b"example")
+        assert calls == ["c3"]
+
+
+@pytest.mark.asyncio
+async def test_lost_pin_response_reconciles_on_ordered_writer():
+    calls = []
+    record = {}
+
+    def request(req):
+        calls.append((req.url.host, req.url.path))
+        if req.url.path == "/add":
+            return httpx.Response(200, json={"Hash": "bafy"})
+        if req.url.path == "/allocations/bafy":
+            return httpx.Response(200 if record else 404, json=record)
+        assert req.url.path == "/pins/bafy"
+        record.update(metadata={"collection": "archive"})
+        raise httpx.ReadTimeout("lost reply", request=req)
+
+    store = backend(pin_everywhere=True, add_order=["http://cluster-b", "http://cluster-a"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(request)) as store._client:
+        assert (await store.store(b"example")).cid == "bafy"
+    assert record["metadata"] == {"collection": "archive"}
+    assert calls == [("cluster-b", path) for path in
+                     ["/add", "/allocations/bafy", "/pins/bafy", "/allocations/bafy"]]

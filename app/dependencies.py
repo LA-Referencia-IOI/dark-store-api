@@ -26,6 +26,7 @@ def get_storage_backend() -> StorageBackend:
         return IPFSClusterBackend(
             ipfs_api_urls=endpoints["ipfs"],
             cluster_api_urls=endpoints["cluster"],
+            add_order=endpoints.get("add_order"),
             health_cache_ttl_seconds=settings.ipfs_health_cache_ttl_seconds,
             add_concurrency=settings.store_add_concurrency,
             status_concurrency=settings.store_status_concurrency,

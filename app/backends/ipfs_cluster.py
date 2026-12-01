@@ -35,8 +35,11 @@ class _EndpointPool:
         self._cooldown_until: dict[str, float] = {}
         self._lock = asyncio.Lock()
 
-    async def ordered(self) -> list[str]:
+    async def ordered(self, fixed_order: tuple[str, ...] = ()) -> list[str]:
         async with self._lock:
+            if fixed_order:
+                available, cooling = self.partition(list(fixed_order))
+                return available or cooling
             start = self._next_index
             self._next_index = (self._next_index + 1) % len(self.urls)
             rotated = list(self.urls[start:]) + list(self.urls[:start])
@@ -68,6 +71,7 @@ class IPFSClusterBackend(StorageBackend):
         *,
         ipfs_api_urls: list[str],
         cluster_api_urls: list[str],
+        add_order: list[str] | None = None,
         timeout: float = 30.0,
         health_cache_ttl_seconds: float = 10.0,
         endpoint_cooldown_seconds: float = 30.0,
@@ -83,6 +87,10 @@ class IPFSClusterBackend(StorageBackend):
             cluster_api_urls, "storage topology Cluster REST endpoints"
         )
 
+        self._add_order = tuple(add_order or ())
+        if add_order is not None and (len(add_order) != len(self.cluster_api_urls)
+                                      or set(add_order) != set(self.cluster_api_urls)):
+            raise ValueError("add_order must contain each Cluster URL exactly once")
         self.timeout = max(float(timeout), 0.1)
         self.health_cache_ttl_seconds = max(float(health_cache_ttl_seconds), 0.0)
         self.last_health: dict[str, Any] = {}
@@ -140,7 +148,7 @@ class IPFSClusterBackend(StorageBackend):
     async def _store_with_slot(self, content: bytes) -> ContentInfo:
         failures: list[str] = []
         client = await self._http()
-        for base_url in await self._cluster_pool.ordered():
+        for base_url in await self._cluster_pool.ordered(self._add_order):
             try:
                 response = await client.post(
                     f"{base_url}/add",
@@ -165,11 +173,24 @@ class IPFSClusterBackend(StorageBackend):
                     # leaves the authoritative pin record and its metadata alone.
                     allocation = await client.get(f"{base_url}/allocations/{info.cid}")
                     if allocation.status_code == 404:
-                        pin = await client.post(
-                            f"{base_url}/pins/{info.cid}",
-                            params={"replication-min": -1, "replication-max": -1},
-                        )
-                        pin.raise_for_status()
+                        try:
+                            pin = await client.post(
+                                f"{base_url}/pins/{info.cid}",
+                                params={"replication-min": -1, "replication-max": -1},
+                            )
+                        except httpx.RequestError as exc:
+                            # A peer can commit the pin before the response is lost.
+                            # A different peer's catalog may still be behind.
+                            if not self._add_order:
+                                raise
+                            try:
+                                observed = await client.get(f"{base_url}/allocations/{info.cid}")
+                            except httpx.RequestError as lookup_error:
+                                raise StorageError(f"pin outcome unknown at {base_url}") from lookup_error
+                            if observed.status_code != 200:
+                                raise StorageError(f"pin outcome unknown at {base_url}") from exc
+                        else:
+                            pin.raise_for_status()
                     else:
                         allocation.raise_for_status()
                 await self._cluster_pool.succeeded(base_url)

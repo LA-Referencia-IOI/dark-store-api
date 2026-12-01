@@ -168,3 +168,13 @@ pins retain their factors. The setting defaults to false.
 - Platform context: [documentation index](https://github.com/LA-Referencia-IOI/dark-deployer/blob/main/docs/README.md)
   and [architecture](https://github.com/LA-Referencia-IOI/dark-deployer/blob/main/docs/architecture.md)
   in the dark-deployer repository.
+
+### Ordered uploads
+
+A version 1 endpoint catalog uses round-robin. Version 2 adds an ordered
+`add_order` array of node IDs, listing every connected Cluster exactly once.
+A writer tries the first available endpoint for every upload, shares its
+endpoint cooldown with readiness checks, and retries the preferred endpoint
+once eligible. Reads and status queries use the ordinary pools. Choose the
+order independently for each writer. Pin allocation and publication thresholds
+are separate from upload routing.
