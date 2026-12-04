@@ -314,14 +314,13 @@ class IPFSClusterBackend(StorageBackend):
 
     async def _global_status_with_slot(self, cid: str) -> dict[str, Any]:
         failures: list[str] = []
-        not_found = 0
         client = await self._http()
         urls = await self._cluster_pool.ordered()
         for base_url in urls:
             try:
                 response = await client.get(f"{base_url}/pins/{cid}")
                 if response.status_code == 404:
-                    not_found += 1
+                    failures.append(f"{base_url}: HTTP 404")
                     continue
                 if self._retryable_status(response.status_code):
                     await self._cluster_pool.failed(base_url)
@@ -342,8 +341,6 @@ class IPFSClusterBackend(StorageBackend):
                 raise StorageError(
                     f"Cluster status failed at {base_url}: {exc}"
                 ) from exc
-        if not_found == len(urls):
-            raise ContentNotFoundError(f"pin not found for CID: {cid}")
         raise StorageError("all local Cluster APIs failed: " + "; ".join(failures))
 
     def _pinned_distribution(self, result: dict[str, Any]) -> tuple[ReplicationInfo, set[str]]:
@@ -357,6 +354,7 @@ class IPFSClusterBackend(StorageBackend):
             ), statuses
         for peer_id, value in peer_map.items():
             if not isinstance(value, dict):
+                statuses.add("unknown")
                 continue
             status = str(value.get("status", "unknown")).lower().strip()
             statuses.add(status)
@@ -380,10 +378,6 @@ class IPFSClusterBackend(StorageBackend):
             assigned_replicas=assigned,
             checked_at=datetime.now(timezone.utc),
         ), statuses
-
-    async def _replication_snapshot(self, cid: str) -> tuple[ReplicationInfo, set[str]]:
-        result = await self._global_status(cid)
-        return self._pinned_distribution(result)
 
     async def retrieve(self, cid: str) -> bytes:
         failures: list[str] = []
@@ -423,35 +417,61 @@ class IPFSClusterBackend(StorageBackend):
         # A local pinned report proves a lower bound of one. A negative or
         # incomplete observation is never proof of absence across the cluster.
         if self._add_order:
-            client = await self._http()
             async with self._status_slots:
                 for url in await self._cluster_pool.ordered(self._add_order):
-                    try:
-                        response = await client.get(f"{url}/pins/{cid}", params={"local": "true"})
-                        if self._retryable_status(response.status_code):
-                            await self._cluster_pool.failed(url)
-                        if response.status_code != 200:
-                            continue
-                        report = response.json()
-                        if not isinstance(report, dict) or report.get("cid") != cid:
-                            continue
-                        peers = report.get("peer_map")
-                        if not isinstance(peers, dict) or len(peers) != 1:
-                            continue
-                        peer = next(iter(peers.values()))
-                        if isinstance(peer, dict) and peer.get("status") in {"pinned", "pin_pinned"}:
-                            await self._cluster_pool.succeeded(url)
-                            return PinStatus(cid, "pinned", ReplicationInfo(
-                                total_replicas=1, assigned_replicas=1, checked_at=datetime.now(timezone.utc)
-                            ))
-                    except httpx.RequestError:
-                        await self._cluster_pool.failed(url)
-                    except ValueError:
-                        continue
+                    observation = await self._local_pin_status(url, cid)
+                    if observation and observation[1] in {"pinned", "pin_pinned"}:
+                        return PinStatus(cid, "pinned", ReplicationInfo(
+                            total_replicas=1, assigned_replicas=1, checked_at=datetime.now(timezone.utc)
+                        ))
         return await self.status(cid)
 
+    async def _local_pin_status(self, url: str, cid: str) -> tuple[str, str] | None:
+        client = await self._http()
+        try:
+            response = await client.get(f"{url}/pins/{cid}", params={"local": "true"})
+            if self._retryable_status(response.status_code):
+                await self._cluster_pool.failed(url)
+            if response.status_code != 200:
+                return None
+            report = response.json()
+        except httpx.RequestError:
+            await self._cluster_pool.failed(url)
+            return None
+        except ValueError:
+            return None
+        if not isinstance(report, dict) or report.get("cid") != cid:
+            return None
+        peers = report.get("peer_map")
+        if not isinstance(peers, dict) or len(peers) != 1:
+            return None
+        peer_id, peer = next(iter(peers.items()))
+        if not peer_id or not isinstance(peer, dict) or peer.get("error"):
+            return None
+        await self._cluster_pool.succeeded(url)
+        return peer_id, str(peer.get("status", "")).lower().strip()
+
+    async def _confirm_unpinned(self, cid: str, report: dict[str, Any]) -> bool:
+        # A global report can omit an unreachable peer. Confirm absence at
+        # every configured endpoint and require distinct peer identities.
+        peers = report["peer_map"]
+        if report.get("cid") != cid or len(peers) < len(self.cluster_api_urls):
+            return False
+        async with self._status_slots:
+            confirmed = set()
+            for url in await self._cluster_pool.ordered():
+                observation = await self._local_pin_status(url, cid)
+                if observation is None:
+                    return False
+                peer_id, status = observation
+                if status != "unpinned" or peer_id not in peers or peer_id in confirmed:
+                    return False
+                confirmed.add(peer_id)
+        return len(confirmed) == len(self.cluster_api_urls)
+
     async def status(self, cid: str) -> PinStatus:
-        replication, statuses = await self._replication_snapshot(cid)
+        report = await self._global_status(cid)
+        replication, statuses = self._pinned_distribution(report)
         if replication.total_replicas:
             overall = "pinned"
         elif replication.pinning_replicas:
@@ -460,10 +480,10 @@ class IPFSClusterBackend(StorageBackend):
             overall = "queued"
         elif replication.error_replicas:
             overall = "error"
-        elif statuses:
-            overall = "unknown"
-        else:
+        elif statuses == {"unpinned"} and await self._confirm_unpinned(cid, report):
             overall = "unpinned"
+        else:
+            overall = "unknown"
         return PinStatus(cid=cid, status=overall, replication=replication)
 
     @staticmethod

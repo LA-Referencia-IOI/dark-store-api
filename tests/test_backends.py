@@ -646,3 +646,53 @@ async def test_first_copy_requires_positive_evidence_for_requested_cid(bad):
     async with httpx.AsyncClient(transport=httpx.MockTransport(cluster)) as client:
         backend._client = client
         assert (await backend.first_copy_status("cid")).replication.total_replicas == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("global_peers", "second_local", "expected"),
+    [
+        (("a", "b"), {"b": {"status": "unpinned"}}, "unpinned"),
+        (("a",), {"b": {"status": "unpinned"}}, "unknown"),
+        ((), {"b": {"status": "unpinned"}}, "unknown"),
+        (("a", "b"), {"b": {"status": "pinning"}}, "unknown"),
+        (("a", "b"), {"a": {"status": "unpinned"}}, "unknown"),
+        (("a", "b"), {"b": {"status": "unpinned", "error": "offline"}}, "unknown"),
+        (("a", "b"), None, "unknown"),
+    ],
+)
+async def test_unpinned_requires_local_confirmation_from_each_peer(
+    global_peers, second_local, expected
+):
+    urls = ["http://a", "http://b"]
+
+    def cluster(request):
+        if request.url.params.get("local") != "true":
+            peers = dict.fromkeys(global_peers, {"status": "unpinned"})
+        elif request.url.host == "a":
+            peers = {"a": {"status": "unpinned"}}
+        elif second_local is None:
+            return httpx.Response(503)
+        else:
+            peers = second_local
+        return httpx.Response(200, json={"cid": "cid", "peer_map": peers})
+
+    store = IPFSClusterBackend(ipfs_api_urls=urls, cluster_api_urls=urls)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cluster)) as client:
+        store._client = client
+        result = await store.status("cid")
+    assert result.status == expected
+
+
+@pytest.mark.asyncio
+async def test_missing_status_response_is_not_explicit_unpinned():
+    urls = ["http://a", "http://b"]
+    store = IPFSClusterBackend(ipfs_api_urls=urls, cluster_api_urls=urls)
+    await store._cluster_pool.failed(urls[1])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(404))
+    ) as client:
+        store._client = client
+        with pytest.raises(StorageError) as error:
+            await store.status("cid")
+    assert not isinstance(error.value, ContentNotFoundError)
