@@ -15,7 +15,7 @@ inventory (`storage` and `overrides.settings.store` sections).
 | `IPFS_HEALTH_CACHE_TTL_SECONDS` | `10` | Write-readiness cache TTL |
 | `REPLICATION_TARGET_REPLICAS` | `2` | Highest `target_replicas` accepted by `POST /v1/replication/ensure` (`422` above it) |
 | `STORE_ADD_CONCURRENCY` | `4` | Concurrent adds |
-| `STORE_STATUS_CONCURRENCY` | `6` | Concurrent status observations |
+| `STORE_STATUS_CONCURRENCY` | `6` | Cluster status slots per process. Up to two for first copies, idle slots available to durability |
 | `STORE_PROMOTION_CONCURRENCY` | `4` | Concurrent promotions |
 | `FILESYSTEM_STORAGE_PATH` | `./storage` | Directory of the test-only filesystem backend |
 | `LOG_LEVEL` | `WARNING` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`; applies to the app and Uvicorn |

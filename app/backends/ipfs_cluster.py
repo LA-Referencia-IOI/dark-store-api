@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from .status_slots import StatusSlots
 from .base import (
     ContentInfo,
     ContentNotFoundError,
@@ -101,7 +102,7 @@ class IPFSClusterBackend(StorageBackend):
             self.cluster_api_urls, endpoint_cooldown_seconds
         )
         self._add_slots = asyncio.Semaphore(max(1, int(add_concurrency)))
-        self._status_slots = asyncio.Semaphore(max(1, int(status_concurrency)))
+        self._status_slots = StatusSlots(status_concurrency)
         self.pin_everywhere = pin_everywhere
         self.promotion_concurrency = max(1, int(promotion_concurrency))
         self._promotion_slots = asyncio.Semaphore(1)
@@ -309,10 +310,6 @@ class IPFSClusterBackend(StorageBackend):
         return None
 
     async def _global_status(self, cid: str) -> dict[str, Any]:
-        async with self._status_slots:
-            return await self._global_status_with_slot(cid)
-
-    async def _global_status_with_slot(self, cid: str) -> dict[str, Any]:
         failures: list[str] = []
         client = await self._http()
         urls = await self._cluster_pool.ordered()
@@ -416,15 +413,17 @@ class IPFSClusterBackend(StorageBackend):
     async def first_copy_status(self, cid: str) -> PinStatus:
         # A local pinned report proves a lower bound of one. A negative or
         # incomplete observation is never proof of absence across the cluster.
-        if self._add_order:
-            async with self._status_slots:
+        async with self._status_slots.acquire(first_copy=True):
+            if self._add_order:
                 for url in await self._cluster_pool.ordered(self._add_order):
                     observation = await self._local_pin_status(url, cid)
                     if observation and observation[1] in {"pinned", "pin_pinned"}:
                         return PinStatus(cid, "pinned", ReplicationInfo(
                             total_replicas=1, assigned_replicas=1, checked_at=datetime.now(timezone.utc)
                         ))
-        return await self.status(cid)
+            # Fallback still belongs to the first-copy request. Never reacquire
+            # a permit here: every slot could be waiting for the same fallback.
+            return await self._status_with_slot(cid)
 
     async def _local_pin_status(self, url: str, cid: str) -> tuple[str, str] | None:
         client = await self._http()
@@ -457,19 +456,22 @@ class IPFSClusterBackend(StorageBackend):
         peers = report["peer_map"]
         if report.get("cid") != cid or len(peers) < len(self.cluster_api_urls):
             return False
-        async with self._status_slots:
-            confirmed = set()
-            for url in await self._cluster_pool.ordered():
-                observation = await self._local_pin_status(url, cid)
-                if observation is None:
-                    return False
-                peer_id, status = observation
-                if status != "unpinned" or peer_id not in peers or peer_id in confirmed:
-                    return False
-                confirmed.add(peer_id)
+        confirmed = set()
+        for url in await self._cluster_pool.ordered():
+            observation = await self._local_pin_status(url, cid)
+            if observation is None:
+                return False
+            peer_id, status = observation
+            if status != "unpinned" or peer_id not in peers or peer_id in confirmed:
+                return False
+            confirmed.add(peer_id)
         return len(confirmed) == len(self.cluster_api_urls)
 
     async def status(self, cid: str) -> PinStatus:
+        async with self._status_slots.acquire():
+            return await self._status_with_slot(cid)
+
+    async def _status_with_slot(self, cid: str) -> PinStatus:
         report = await self._global_status(cid)
         replication, statuses = self._pinned_distribution(report)
         if replication.total_replicas:

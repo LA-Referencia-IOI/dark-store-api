@@ -90,9 +90,22 @@ share the in-flight check. Kubo keeps a separate availability history.
 | `status` | `pinned`, `pinning`, `queued`, `unpinned`, `error`, `unknown` |
 
 Health fails when several visible Cluster peers advertise the same Kubo peer
-identity, since that would inflate HA replica counts. Batch status runs up to
-200 CIDs concurrently (`STORE_STATUS_CONCURRENCY`); a timeout is reported for that
-CID only.
+identity, since that would inflate HA replica counts. A status batch accepts
+up to 200 CIDs. A timeout is reported for the affected CID only.
+
+The Cluster backend shares a budget of `STORE_STATUS_CONCURRENCY` in-flight
+observations per process across individual reads and batches. With six slots,
+up to two serve the `first_copy_cids` subset. Full observations can borrow
+either when idle. A waiting first copy gets the next released slot up to its
+limit. No request in flight is cancelled to reclaim capacity. Checking the
+preferred peer, falling back to global status and confirming absence all
+happen under the same permit. An exception or cancellation releases it.
+
+With two slots, at most one is used for first copies. One slot serializes
+both classes in arrival order. With three or more, the first-copy cap is two.
+Deploying additional Store processes multiplies this budget. Add and promotion
+concurrency are independent. The scheduling decision does not change the
+replica counts, pin allocations or the read-only policy.
 
 ## Durability promotion (`replication/ensure`)
 

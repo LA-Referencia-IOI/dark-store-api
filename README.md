@@ -24,6 +24,13 @@ another.
 
 A batch may include `first_copy_cids`, a subset of its requested CIDs. For those CIDs a Store with a configured add order checks peer-local pin status in that order. One matching local pinned report establishes a lower bound of one. If the peers cannot confirm a copy, Store consults global status. Omit the field for full replica counts, including checks before releasing retained data.
 
+The Cluster backend shares `STORE_STATUS_CONCURRENCY` across status requests
+in each Store process. At the default of six, first-copy checks can use two
+slots and durability can use all six while those slots are idle. When a first
+copy is waiting, it gets the next available slot within its two-slot limit.
+In-flight reads finish normally. See [status scheduling](docs/architecture.md#status-model).
+
+
 
 A successful write returns the accepted CID; it does not imply a pin has been
 observed yet:
