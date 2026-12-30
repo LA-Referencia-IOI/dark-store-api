@@ -312,7 +312,9 @@ class IPFSClusterBackend(StorageBackend):
     async def _global_status(self, cid: str) -> dict[str, Any]:
         failures: list[str] = []
         client = await self._http()
-        urls = await self._cluster_pool.ordered()
+        # A nearby coordinator saves a network hop. Always request the full
+        # peer map, even when the preferred peer already has a local pin.
+        urls = await self._cluster_pool.ordered(self._add_order)
         for base_url in urls:
             try:
                 response = await client.get(f"{base_url}/pins/{cid}")

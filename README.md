@@ -63,7 +63,8 @@ full topology: only its Kubo and Cluster REST failover endpoints.
 | `STORE_API_MODE` | `read_write` (default) or `read_only`; a reader rejects publication and pin-allocation changes |
 | `LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING` (default), `ERROR` or `CRITICAL`; use `DEBUG` for detailed diagnostics; applies to Store API and Uvicorn logs |
 
-Kubo and Cluster REST endpoints use round-robin selection. A
+Kubo reads use round-robin selection. Cluster uploads and pin status requests
+use the configured endpoint order and otherwise rotate. A
 timeout, refused connection, `429` or `5xx` places an endpoint in a 30-second
 cooldown; it rejoins automatically. Store returns after Cluster accepts the CID;
 the replication worker observes and repairs pins asynchronously.
@@ -179,12 +180,13 @@ pins retain their factors. The setting defaults to false.
   and [architecture](https://github.com/LA-Referencia-IOI/dark-deployer/blob/main/docs/architecture.md)
   in the dark-deployer repository.
 
-### Ordered uploads
+### Ordered uploads and status checks
 
 A version 1 endpoint catalog uses round-robin. Version 2 adds an ordered
 `add_order` array of node IDs, listing every connected Cluster exactly once.
 A writer tries the first available endpoint for every upload, shares its
 endpoint cooldown with readiness checks, and retries the preferred endpoint
-once eligible. Reads and status queries use the ordinary pools. Choose the
-order independently for each writer. Pin allocation and publication thresholds
-are separate from upload routing.
+once eligible. The same order selects the coordinator for global pin status.
+Store still requests the complete peer map. Only a scoped first-copy check
+can rely on one positive local report. Kubo reads, pin allocation and
+publication thresholds are independent of this preference.

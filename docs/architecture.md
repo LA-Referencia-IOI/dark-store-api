@@ -79,7 +79,11 @@ share the in-flight check. Kubo keeps a separate availability history.
 
 ## Status model
 
-`GET {cluster}/pins/{cid}` gives per-peer assignments. Store API reports:
+`GET {cluster}/pins/{cid}` gives per-peer assignments. When the writer has
+an `add_order`, it contacts the first eligible coordinator in that order.
+This avoids an extra round trip if the nearest coordinator is first.
+The query remains global, including on failover. Unordered catalogs rotate
+coordinators. Store API reports:
 
 | Field | Meaning |
 |---|---|

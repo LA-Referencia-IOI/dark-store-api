@@ -610,6 +610,52 @@ async def test_lost_pin_response_reconciles_on_ordered_writer():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("preferred", ["a", "b", None])
+async def test_global_status_uses_add_order_or_rotates_without_it(preferred):
+    urls = ["http://a", "http://b"]
+    order = sorted(urls, reverse=preferred == "b") if preferred else None
+    calls = []
+
+    def cluster(request):
+        assert not request.url.query
+        calls.append(request.url.host)
+        peers = {"a": {"status": "pinned"}, "b": {"status": "pinned"}}
+        return httpx.Response(200, json={"cid": "cid", "peer_map": peers})
+
+    store = IPFSClusterBackend(ipfs_api_urls=urls, cluster_api_urls=urls, add_order=order)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cluster)) as client:
+        store._client = client
+        for _ in range(3):
+            assert (await store.status("cid")).replication.total_replicas == 2
+    assert calls == ([preferred] * 3 if preferred else ["a", "b", "a"])
+
+
+@pytest.mark.asyncio
+async def test_global_status_falls_back_and_returns_to_preferred_coordinator(monkeypatch):
+    clock = 100
+    monkeypatch.setattr("app.backends.ipfs_cluster.monotonic", lambda: clock)
+    urls = ["http://a", "http://b"]
+    calls = []
+
+    def cluster(request):
+        assert not request.url.query
+        calls.append(request.url.host)
+        if len(calls) == 1:
+            return httpx.Response(503)
+        peers = {"a": {"status": "pinning"}, "b": {"status": "pinned"}}
+        return httpx.Response(200, json={"cid": "cid", "peer_map": peers})
+
+    store = IPFSClusterBackend(ipfs_api_urls=urls, cluster_api_urls=urls, add_order=urls)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cluster)) as client:
+        store._client = client
+        for clock in (100, 129, 131):
+            result = await store.status("cid")
+            assert result.replication.total_replicas == 1
+            assert result.replication.pinning_replicas == 1
+    assert calls == ["a", "b", "b", "a"]
+
+
+@pytest.mark.asyncio
 async def test_first_copy_fallback_does_not_change_global_durability():
     urls = ["http://a", "http://b"]
     calls = []
