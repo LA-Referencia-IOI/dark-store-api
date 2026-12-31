@@ -74,6 +74,21 @@ contract for a bounded list and is used by the replication worker to observe
 L1 y L2 together. Publication and payload-retention policy are owned by the
 minter, not by Store API.
 
+When a CID cannot be classified, look for `cluster_status_incomplete` in
+Store's warning logs. Each entry gives the CID, scope (`first_copy` or
+`full`), reason and ordered attempts. For example,
+`local:1:200:4.2ms,global:2:503:75.1ms` identifies the lookup type, one-based
+position in the configured Cluster endpoint list (before reordering), HTTP
+status or transport exception class, and request time excluding slot waits.
+The global endpoint is the coordinator, not necessarily the peer holding a pin.
+
+An empty or partial peer map, conflicting local reports and failed requests
+can all yield `unknown`. Check the reason before diagnosing missing content.
+The diagnostic uses the requests already made and excludes endpoint URLs,
+response bodies and raw exception messages.
+
+See the [Omarchy partial-response test](docs/evidence/2026-12-31-incomplete-status/README.md).
+
 `total_replicas` counts only confirmed `pinned` peers; queued and pinning are
 normal asynchronous progress, while `error` is a real Cluster error.
 `assigned_replicas` counts all peer assignments. Store API reports health as

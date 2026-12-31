@@ -185,7 +185,7 @@ async def get_status(
     except ContentNotFoundError:
         raise HTTPException(status_code=404, detail=f"Pin not found: {cid}")
     except StorageError as e:
-        logger.error(f"Status check error: {e}")
+        logger.error("Status check failed: %s", type(e).__name__)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -223,7 +223,8 @@ async def get_status_batch(
                 replication=ReplicationResponse(total_replicas=0, checked_at=datetime.now(timezone.utc)),
             )
         except StorageError as exc:
-            logger.warning("CID status observation deferred cid=%s: %s", cid, exc)
+            # Cluster already logged the attempted peers. Raw exceptions may contain URLs.
+            logger.debug("CID status observation deferred: %s", type(exc).__name__)
             return StatusResponse(
                 cid=cid,
                 status="unknown",

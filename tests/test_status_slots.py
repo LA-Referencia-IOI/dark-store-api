@@ -97,3 +97,51 @@ async def test_fallback_and_absence_confirmation_share_one_permit(limit):
         async with asyncio.timeout(3):
             assert (await backend.first_copy_status("cid")).status == "unpinned"
             assert (await backend.status("cid")).status == "unpinned"
+
+
+async def test_incomplete_status_logs_only_the_affected_cid_and_attempts(caplog):
+    urls = ["http://first", "http://second"]
+    backend = IPFSClusterBackend(ipfs_api_urls=urls, cluster_api_urls=urls, add_order=urls)
+    calls = []
+
+    def cluster(request):
+        cid = request.url.path.split("/")[-1]
+        calls.append(cid)
+        if cid == "good":
+            peers = {"a": {"status": "pinned"}}
+        elif request.url.params.get("local"):
+            peers = {"a": {"status": "pinning"}}
+        else:
+            peers = {"a": {"status": "unpinned"}}
+        return httpx.Response(200, json={"cid": cid, "peer_map": peers})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cluster)) as client:
+        backend._client = client
+        result = await get_status_batch(
+            BatchStatusRequest(cids=["good", "pending"], first_copy_cids=["pending"]), backend,
+        )
+    assert [item.status for item in result.statuses] == ["pinned", "unknown"]
+    assert calls.count("good") == 1 and calls.count("pending") == 3
+    assert "cid=good" not in caplog.text
+    assert "cid=pending scope=first_copy reason=partial_peer_map" in caplog.text
+    for attempt in ("local:1:200:", "local:2:200:", "global:1:200:"):
+        assert attempt in caplog.text
+    assert caplog.text.count("ms") >= 3
+
+
+async def test_failed_coordinators_do_not_log_credentials_or_raw_errors(caplog):
+    urls = ["http://operator:SECRET@first", "http://second"]
+    backend = IPFSClusterBackend(ipfs_api_urls=urls, cluster_api_urls=urls)
+
+    def cluster(request):
+        if request.url.host == "first":
+            raise httpx.ReadTimeout("PRIVATE", request=request)
+        return httpx.Response(503, text="PRIVATE")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cluster)) as client:
+        backend._client = client
+        result = await get_status_batch(BatchStatusRequest(cids=["somecid"]), backend)
+    assert result.statuses[0].status == "unknown"
+    assert "reason=global_failed" in caplog.text
+    assert "global:1:ReadTimeout:" in caplog.text and "global:2:503:" in caplog.text
+    assert "PRIVATE" not in caplog.text and "SECRET" not in caplog.text
